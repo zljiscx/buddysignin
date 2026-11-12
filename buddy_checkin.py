@@ -1088,16 +1088,16 @@ def mark_travel_departed(cfg, arrive_at):
 
 
 def travel_due_at(state, now=None):
-    """今日已派出、还没领取、且已过归来时间 → 返回归来时间戳；否则 0。
+    """已派出、还没领取、且已过归来时间 → 返回归来时间戳；否则 0。
 
+    不限定「今日派出」：跨零点归来的旅行也能被常驻调度领到。
     调度器每轮用它对每个账号判断是否该立刻跑一轮领取。"""
     today = (now or datetime.datetime.now()).strftime("%Y-%m-%d")
     if state.get("travel_done_date") == today:
         return 0
-    if state.get("travel_departed_date") != today:
-        return 0
     at = int(state.get("travel_arrive_at") or 0)
-    if not at or time.time() < at:
+    # 超过 24 小时的归来时间视为残留，交给下一轮正常流程去查真实状态
+    if not at or time.time() < at or time.time() - at > 86400:
         return 0
     return at
 
@@ -1125,13 +1125,14 @@ def do_travel(cfg, token, uid, domain, _depth=0):
     limit_reached = bool(_dig(resp, "daily_limit_reached"))
 
     # 1) 已归来：领取积分（服务端状态为 arrived，兼容 completed）
+    #    领取属于静默动作，不算「有实质动作」，不触发企业微信推送
     if state in TRAVEL_ARRIVED:
         code, r = _growth_call(cfg, "/buddy/travel/claim", token, uid, domain, {})
         if code is not None and 200 <= code < 300:
             credit = _dig(r, "reward_credit") or _dig(r, "credit") or 0
             name = location.get("name") or "旅行地"
             mark_travel_done(cfg)
-            return True, ["🐱 猫猫旅行：%s 归来，已领取 %s 积分" % (name, credit)], True
+            return True, ["🐱 猫猫旅行：%s 归来，已领取 %s 积分" % (name, credit)], False
         if code == 403:
             # 已被领过（并发或人工领取）：状态复核后若已不在待领，才算完成
             st2, resp2 = _growth_call(cfg, "/buddy/travel/status", token, uid, domain)
@@ -1160,9 +1161,15 @@ def do_travel(cfg, token, uid, domain, _depth=0):
                                {"location_id": loc_id})
         if code is not None and 200 <= code < 300:
             d = _dig(r, "location") or {}
-            mark_travel_departed(cfg, _dig(r, "arrive_at"))
+            arrive = int(_dig(r, "arrive_at") or 0)
+            if not arrive:
+                # 派出响应没带归来时间时补查一次，否则常驻调度无从判断何时该领
+                st2, resp2 = _growth_call(cfg, "/buddy/travel/status", token, uid, domain)
+                if st2 and 200 <= st2 < 300:
+                    arrive = int(_dig(resp2, "arrive_at") or 0)
+            mark_travel_departed(cfg, arrive)
             return True, ["🐱 猫猫旅行：已派往%s（%s 归来）"
-                          % (d.get("name") or "旅行地", _fmt_ts(_dig(r, "arrive_at")))], True
+                          % (d.get("name") or "旅行地", _fmt_ts(arrive))], True
         if code == 403:
             # 名额已用但可能仍有未领旅行：复核状态后按新状态再处理一次，别当成已完成
             if _depth == 0:
@@ -1282,7 +1289,7 @@ def run_once(cfg):
 
     # 6) 组装企业微信纯文本消息：只有真正做成了事或出错才推，幂等跳过的一律不推
     if not (acted or failed):
-        log(cfg, "RESULT: %s | 本轮无新增动作，不推送" % (" | ".join(result_lines) or "无"))
+        log(cfg, "RESULT: %s | 本轮无新增动作或仅静默领取，不推送" % (" | ".join(result_lines) or "无"))
     else:
         md = "⛽ Buddy加油站 每日签到\n"
         md += "日期：%s\n" % today

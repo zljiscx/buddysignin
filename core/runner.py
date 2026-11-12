@@ -158,13 +158,13 @@ def _tick(stop_event, log):
     slots = ["%02d:%02d" % t for t in scheduler_times()]
     hhmm = now.strftime("%H:%M")
     pending = [s for s in slots if s <= hhmm and s not in done]
-    ready = travel_ready()
-
-    if not pending and not ready:
-        stop_event.wait(30)     # 30 秒轮询：设置改动、系统时间漂移都能跟上
-        return
 
     if not pending:
+        # 只在没有时间点待跑时才单独处理旅行，避免与 run_all 抢跑并写脏节流时间
+        ready = travel_ready()
+        if not ready:
+            stop_event.wait(30)     # 30 秒轮询：设置改动、系统时间漂移都能跟上
+            return
         # 只为旅行归来而触发：只跑这些账号，不动时间点记录
         log("[调度] 猫猫旅行已归来，立即领取：%s"
             % "、".join("%s（%s）" % (a.get("name") or a["id"], bc._fmt_ts(at))
