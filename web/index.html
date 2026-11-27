@@ -126,7 +126,7 @@
 </div>
 
 <dialog id="addDlg">
-  <div class="dlg-head"><strong>添加账号</strong><button class="btn" onclick="addDlg.close()">关闭</button></div>
+  <div class="dlg-head"><strong id="addDlgTitle">添加账号</strong><button class="btn" onclick="addDlg.close()">关闭</button></div>
   <div class="dlg-body">
 
     <section class="fgroup">
@@ -251,6 +251,7 @@ function render(){
         </div>
         <div class="actions">
           <button class="btn primary" data-run="${esc(a.id)}">立即执行</button>
+          <button class="btn" data-token="${esc(a.id)}">更新 Token</button>
           <button class="btn" data-log="${esc(a.id)}">日志</button>
           <button class="btn" data-toggle="${esc(a.id)}">${a.enabled?'停用':'启用'}</button>
           <button class="btn danger" data-del="${esc(a.id)}">删除</button>
@@ -288,6 +289,7 @@ $('#list').addEventListener('click', async e=>{
       const r = await api(`/api/accounts/${encodeURIComponent(b.dataset.log)}/logs?lines=300`);
       $('#logBody').textContent = r.log || '（空）';
     }
+    if(b.dataset.token){ openAdd(b.dataset.token); }
     if(b.dataset.toggle){
       const a = accounts.find(x=>x.id===b.dataset.toggle);
       await api(`/api/accounts/${encodeURIComponent(a.id)}`, {method:'PATCH', body:JSON.stringify({name:a.name, enabled:!a.enabled})});
@@ -314,15 +316,34 @@ async function runAll(){
   await refresh();
 }
 
-function openAdd(){ addDlg.showModal(); }
+let addMode = null;   // null = 新增；{id} = 给已有账号换 token
+function openAdd(id){
+  const acc = id ? accounts.find(x=>x.id===id) : null;
+  addMode = acc ? {id: acc.id} : null;
+  $('#addDlgTitle').textContent = acc ? '更新 Token' : '添加账号';
+  $('#addName').value = acc ? acc.name : '';
+  $('#addToken').value = '';
+  $('#addMsg').textContent = '';
+  addDlg.showModal();
+}
 async function doAdd(){
   const token = $('#addToken').value.trim();
   if(!token) return $('#addMsg').textContent = '请填入 token';
+  const name = $('#addName').value.trim();
   $('#addBtn').disabled = true;
   try{
-    const r = await api('/api/accounts', {method:'POST', body: JSON.stringify({token, name: $('#addName').value.trim()})});
+    if(addMode){
+      const id = encodeURIComponent(addMode.id);
+      await api(`/api/accounts/${id}/token`, {method:'POST', body: JSON.stringify({token})});
+      if(name && name !== (accounts.find(x=>x.id===addMode.id)?.name || '')){
+        await api(`/api/accounts/${id}`, {method:'PATCH', body: JSON.stringify({name})});
+      }
+      toast('Token 已更新');
+    }else{
+      const r = await api('/api/accounts', {method:'POST', body: JSON.stringify({token, name})});
+      toast('已添加：' + (r.account?.name || r.id));
+    }
     addDlg.close(); $('#addToken').value=''; $('#addName').value=''; $('#addMsg').textContent='';
-    toast('已添加：' + (r.account?.name || r.id));
     await refresh();
   }catch(e){ $('#addMsg').textContent = e.message; }
   finally{ $('#addBtn').disabled = false; }

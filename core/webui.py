@@ -294,6 +294,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "账号不存在"}, 404)
             res = runner.run_account(a, manual=True)
             return self._json(res)
+        m = re.match(r"^/api/accounts/([^/]+)/token$", path)
+        if m:
+            a = accounts.get_account(urllib.parse.unquote(m.group(1)))
+            if not a:
+                return self._json({"error": "账号不存在"}, 404)
+            return self._replace_token(a)
         return self._json({"error": "not found"}, 404)
 
     def do_PATCH(self):
@@ -375,6 +381,28 @@ class Handler(BaseHTTPRequestHandler):
                                 enabled=True)
         accounts.write_state(aid, "token_store.json", store)
         return self._json({"ok": True, "id": aid, "account": _profile(accounts.get_account(aid))})
+
+    def _replace_token(self, account):
+        """只替换凭据，保留备注、签到状态与日志。必须是同一个账号（uid 一致）。"""
+        aid = account["id"]
+        blob = _parse_token_blob(self._body().get("token") or "")
+        if not blob:
+            return self._json({"error": "无法识别 token（需明文 JWT 或 transfer code）"}, 400)
+        try:
+            store = _build_store(blob, account.get("name") or "")
+        except ValueError as e:
+            return self._json({"error": str(e)}, 400)
+        if store["uid"] != aid:
+            return self._json({"error": "这是另一个账号的凭据（uid %s），请用「添加账号」"
+                                        % store["uid"]}, 400)
+        # 只粘了裸 JWT 时保留原有的续期凭据，别把自动续期弄丢
+        old = accounts.read_state(aid, "token_store.json")
+        for k in ("refresh_token", "refresh_expires_at", "refresh_token_expires_at", "domain"):
+            if old.get(k) and not store.get(k):
+                store[k] = old[k]
+        accounts.write_state(aid, "token_store.json", store)
+        return self._json({"ok": True, "id": aid,
+                           "account": _profile(accounts.get_account(aid))})
 
     # ---------- 设置（全局） ----------
     def _save_settings(self):

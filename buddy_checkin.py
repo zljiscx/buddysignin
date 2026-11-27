@@ -5,6 +5,7 @@
 import sys
 import json
 import os
+import re
 import base64
 import time
 import uuid
@@ -27,12 +28,14 @@ AUTH_REL_PATH = os.path.join(
 # 对话（连续登录信号）：默认开启，每天一次真实提问
 DEFAULT_CHAT = {
     "enabled": True,
-    "model": "hy3",
+    "model": "auto",        # auto = 自动选服务端标记为免费的模型；也可填固定的模型 id
     "prompt": "只回复一个好字",
     "timeout": 90,
 }
 
 MODEL_NAMES = {"hy3": "Hy3", "fast-model": "Fast"}
+AUTO_MODEL = "auto"
+LEGACY_MODELS = {"hy3"}     # 已收费/下线的旧默认，按 auto 处理
 
 DEFAULT_CONFIG = {
     "api_bases": [
@@ -66,6 +69,8 @@ ENDPOINT_CONV = "/v2/as/conversations/"
 ENDPOINT_SESSION = "/console/as/conversations/%s/session"
 ENDPOINT_REPORT = "/v2/report"
 ENDPOINT_CHAT = "/v2/chat/completions"
+ENDPOINT_MODELS = "/v2/enterprises/personal/models"   # 个人模型清单（含 credits 倍率）
+MODEL_FREE_RATE = 0.0
 CLOUD_STATE_PATH = os.path.join(HERE, "data", "cloud_state.json")  # 对话状态：会话复用 + 当日成功记录
 
 ENDPOINT_GROWTH = "/v2/activity/growth"
@@ -619,6 +624,9 @@ def do_claim(cfg, token, uid, domain, max_retry=3, retry_gap=30):
                 log(cfg, "claim 第 %d/%d 次网络不可达：%s" % (attempt, max_retry, body))
                 time.sleep(retry_gap)
                 continue
+            if st == 401:      # 凭据失效，重试无意义
+                result_lines.append("❌ 签到被拒：凭据已失效（HTTP 401）")
+                return False, result_lines, {}
             resp = json.loads(body)
             code = resp.get("code")
             msg = resp.get("msg", "")
@@ -685,10 +693,12 @@ def chat_done_today(cfg):
     return load_cloud_state(cfg).get("last_chat_date") == today
 
 
-def create_conversation(cfg, token, uid, domain):
-    """在服务端创建真实会话，返回 (conversation_id, session_token, acp_link)。"""
+def create_conversation(cfg, token, uid, domain, model=None):
+    """在服务端创建真实会话，返回 (conversation_id, session_token, acp_link)。
+    model 在创建时指定才生效，后续 prompt 换模型要重建会话。"""
+    body = json.dumps({"model": model}, ensure_ascii=False).encode() if model else b"{}"
     for base in cfg["api_bases"]:
-        st, rbody = http_post(base.rstrip("/") + ENDPOINT_CONV, token, b"{}",
+        st, rbody = http_post(base.rstrip("/") + ENDPOINT_CONV, token, body,
                               cfg["timeout"], cfg["follow_redirects"], uid, domain, None)
         if st is None:
             continue
@@ -702,10 +712,11 @@ def create_conversation(cfg, token, uid, domain):
     return None, None, None
 
 
-def resolve_conversation(cfg, token, uid, domain, state):
-    """优先复用已保存的会话（避免每天新建一堆），拿不到才创建。返回 (cid, tok, link, reused)。"""
+def resolve_conversation(cfg, token, uid, domain, state, model=None):
+    """优先复用已保存的会话（避免每天新建一堆），拿不到或模型变了才创建。
+    返回 (cid, tok, link, reused)。"""
     old = state.get("conversationId")
-    if old:
+    if old and state.get("conversation_model") == model:
         for base in cfg["api_bases"]:
             st, raw = http_get(base.rstrip("/") + ENDPOINT_SESSION % old,
                                token, uid, domain, cfg["timeout"])
@@ -717,9 +728,10 @@ def resolve_conversation(cfg, token, uid, domain, state):
                     return old, d["token"], d["link"], True
             except Exception:
                 pass
-    cid, stok, link = create_conversation(cfg, token, uid, domain)
+    cid, stok, link = create_conversation(cfg, token, uid, domain, model)
     if cid:
         state["conversationId"] = cid
+        state["conversation_model"] = model
         save_cloud_state(cfg, state)
     return cid, stok, link, False
 
@@ -925,35 +937,90 @@ def run_chat_completions(cfg, token, uid, domain, prompt, model, timeout):
     return False, last, time.time() - t0
 
 
+def _credit_rate(model):
+    """服务端 models[].credits 形如 "x0.29 credits" / "x0.00"，返回倍率；无该字段返回 None。"""
+    m = re.match(r"^x\s*([0-9]*\.?[0-9]+)", str(model.get("credits") or "").strip())
+    return float(m.group(1)) if m else None
+
+
+def fetch_free_models(cfg, token, uid, domain):
+    """模型清单里倍率为 0 的对话模型 id（保持服务端顺序）；拿不到返回 []。"""
+    for base in cfg["api_bases"]:
+        st, body = http_get(base.rstrip("/") + ENDPOINT_MODELS, token, uid, domain, cfg["timeout"])
+        if st != 200:
+            continue
+        try:
+            obj = json.loads(body) if isinstance(body, (str, bytes)) else body
+            data = obj.get("data") or {}
+        except Exception:
+            continue
+        out = []
+        for m in (data.get("models") or []):
+            if _credit_rate(m) != MODEL_FREE_RATE:
+                continue
+            tags = [str(t) for t in (m.get("tags") or [])]
+            if any(t.startswith(("text-to-", "image-")) for t in tags):
+                continue
+            mid = m.get("id")
+            if mid and mid != AUTO_MODEL:
+                out.append(mid)
+        return out
+    return []
+
+
+def pick_chat_models(cfg, token, uid, domain, chat_cfg, state):
+    """候选模型：配置了固定模型就只用它；auto 时取免费模型，上次成功的排最前。
+    返回 [] 表示不指定模型，走服务端默认。"""
+    fixed = str(chat_cfg.get("model") or AUTO_MODEL).strip()
+    if fixed and fixed != AUTO_MODEL and fixed not in LEGACY_MODELS:
+        return [fixed]
+    free = fetch_free_models(cfg, token, uid, domain)
+    if not free:
+        return []
+    last = state.get("last_good_model")
+    if last in free:
+        free = [last] + [x for x in free if x != last]
+    return free[:2]
+
+
 def do_chat(cfg, token, uid, username, domain, chat_cfg):
     """发一条真实提问（会话复用 + 上报 + ACP）。成功则写入当日记录。返回 (ok, 结果行)。"""
     prompt = chat_cfg.get("prompt") or DEFAULT_CHAT["prompt"]
-    model = chat_cfg.get("model") or "hy3"
     timeout = int(chat_cfg.get("timeout") or 90)
-
     state = load_cloud_state(cfg)
-    cid, stok, link, reused = resolve_conversation(cfg, token, uid, domain, state)
+    candidates = pick_chat_models(cfg, token, uid, domain, chat_cfg, state) or [None]
 
-    # 发送时刻上报（带真实 conversationId；拿不到会话时用随机 id，记账可能不认）
-    ev = build_chat_event(uid, username, model, prompt, state, cid)
-    rst, rcode, _ = report_chat(cfg, token, uid, domain, ev)
+    ok, detail, used, reused, rst = False, "未执行", None, False, None
+    for model in candidates:
+        cid, stok, link, reused = resolve_conversation(cfg, token, uid, domain, state, model)
+        # 发送时刻上报（带真实 conversationId）
+        ev = build_chat_event(uid, username, model or DEFAULT_CHAT["model"], prompt, state, cid)
+        rst, _, _ = report_chat(cfg, token, uid, domain, ev)
 
-    ok, detail = False, "未执行"
-    if cid and stok and link:
-        aok, ares = acp_prompt(link, stok, cid, prompt, uid, domain, timeout)
-        if aok:
-            text = extract_acp_text(ares)
-            ok = True
-            detail = ("模型=%s 回复：%s" % (model, text[:120])) if text else "ACP 已完成推理"
-        else:
-            log(cfg, "CHAT ACP 失败(%s)，回退 chat/completions" % ares[:120])
-    if not ok:
-        ok, detail, _ = run_chat_completions(cfg, token, uid, domain, prompt, model, timeout)
+        if cid and stok and link:
+            aok, ares = acp_prompt(link, stok, cid, prompt, uid, domain, timeout)
+            if aok:
+                text = extract_acp_text(ares)
+                ok = True
+                detail = ("模型=%s 回复：%s" % (model or "默认", text[:80])) if text \
+                    else ("模型=%s ACP 已完成推理" % (model or "默认"))
+            else:
+                log(cfg, "CHAT ACP 失败(%s)，回退 chat/completions" % str(ares)[:120])
+        if not ok:
+            ok, detail, _ = run_chat_completions(cfg, token, uid, domain, prompt,
+                                                 model or DEFAULT_CHAT["model"], timeout)
+        if ok:
+            used = model
+            break
+        log(cfg, "CHAT 模型 %s 未成功，换下一个候选" % (model or "服务端默认"))
 
     if ok:
         state["last_chat_date"] = datetime.datetime.now().strftime("%Y-%m-%d")
         state["last_chat_time"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        state["last_chat_model"] = model
+        state["last_chat_model"] = used or ""
+        state["last_good_model"] = used or ""
+        if used:
+            state["conversation_model"] = used
         save_cloud_state(cfg, state)
 
     line = "✅ 对话成功（%s，会话%s）" % (detail, "复用" if reused else "新建")
@@ -1301,6 +1368,9 @@ def run_once(cfg):
         if refresh_note:
             md += "%s\n" % refresh_note
         md += "\n" + "\n".join(result_lines) + "\n"
+        if "续期失败" in refresh_note or "401" in " ".join(result_lines):
+            md += ("\n👉 凭据已失效：在管理台该账号卡片点「更新 Token」，"
+                   "用登录该账号的电脑运行 buddy_auth.py 导出后粘贴新的 transfer code。\n")
 
         status, body = push_wecom(cfg, md)
         if status is None:
