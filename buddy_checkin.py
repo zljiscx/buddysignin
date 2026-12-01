@@ -67,6 +67,8 @@ ENDPOINT_REFRESH = "/v2/plugin/auth/token/refresh"   # 插件网关续期（网�
 
 ENDPOINT_CONV = "/v2/as/conversations/"
 ENDPOINT_SESSION = "/console/as/conversations/%s/session"
+# 签到专用会话的固定名称：本地记录丢了也能在服务端按名字找回，始终复用同一个会话
+CONV_NAME = "Buddy 每日签到"
 ENDPOINT_REPORT = "/v2/report"
 ENDPOINT_CHAT = "/v2/chat/completions"
 ENDPOINT_MODELS = "/v2/enterprises/personal/models"   # 个人模型清单（含 credits 倍率）
@@ -693,10 +695,15 @@ def chat_done_today(cfg):
     return load_cloud_state(cfg).get("last_chat_date") == today
 
 
-def create_conversation(cfg, token, uid, domain, model=None):
+def create_conversation(cfg, token, uid, domain, model=None, name=None):
     """在服务端创建真实会话，返回 (conversation_id, session_token, acp_link)。
-    model 在创建时指定才生效，后续 prompt 换模型要重建会话。"""
-    body = json.dumps({"model": model}, ensure_ascii=False).encode() if model else b"{}"
+    model 与 name 只在创建时生效，后续换模型要重建会话。"""
+    payload = {}
+    if model:
+        payload["model"] = model
+    if name:
+        payload["name"] = name
+    body = json.dumps(payload, ensure_ascii=False).encode() if payload else b"{}"
     for base in cfg["api_bases"]:
         st, rbody = http_post(base.rstrip("/") + ENDPOINT_CONV, token, body,
                               cfg["timeout"], cfg["follow_redirects"], uid, domain, None)
@@ -712,27 +719,72 @@ def create_conversation(cfg, token, uid, domain, model=None):
     return None, None, None
 
 
+def list_conversations(cfg, token, uid, domain):
+    """服务端会话列表 → [(id, name, createdAt)]，按创建时间倒序。拿不到返回 []。"""
+    for base in cfg["api_bases"]:
+        st, body = http_get(base.rstrip("/") + ENDPOINT_CONV, token, uid, domain, cfg["timeout"])
+        if st != 200:
+            continue
+        try:
+            data = (json.loads(body) if isinstance(body, (str, bytes)) else body).get("data") or {}
+        except Exception:
+            continue
+        rows = [(c.get("id"), c.get("name") or "", c.get("createdAt") or "")
+                for c in (data.get("conversations") or []) if c.get("id")]
+        return sorted(rows, key=lambda x: x[2], reverse=True)
+    return []
+
+
+def open_session(cfg, token, uid, domain, conv_id):
+    """取已存在会话的 (session_token, acp_link)；会话不可用返回 None。"""
+    for base in cfg["api_bases"]:
+        st, raw = http_get(base.rstrip("/") + ENDPOINT_SESSION % conv_id,
+                           token, uid, domain, cfg["timeout"])
+        if st != 200:
+            continue
+        try:
+            d = json.loads(raw).get("data") or {}
+            if d.get("token") and d.get("link"):
+                return d["token"], d["link"]
+        except Exception:
+            pass
+    return None
+
+
 def resolve_conversation(cfg, token, uid, domain, state, model=None):
-    """优先复用已保存的会话（避免每天新建一堆），拿不到或模型变了才创建。
-    返回 (cid, tok, link, reused)。"""
+    """复用同一个签到会话：先按固定名称在服务端找回（多实例、容器重建也收敛到同一个），
+    再退到本地记录，都没有才新建。返回 (cid, tok, link, reused)。"""
     old = state.get("conversationId")
-    if old and state.get("conversation_model") == model:
-        for base in cfg["api_bases"]:
-            st, raw = http_get(base.rstrip("/") + ENDPOINT_SESSION % old,
-                               token, uid, domain, cfg["timeout"])
-            if st != 200:
-                continue
-            try:
-                d = json.loads(raw).get("data") or {}
-                if d.get("token") and d.get("link"):
-                    return old, d["token"], d["link"], True
-            except Exception:
-                pass
-    cid, stok, link = create_conversation(cfg, token, uid, domain, model)
+    same_model = state.get("conversation_model") == model
+
+    found = ""
+    for cid, cname, _ in list_conversations(cfg, token, uid, domain):
+        if cname == CONV_NAME:
+            found = cid
+            break
+
+    # 同名会话：模型没变直接复用；只有"本地记录就是它但模型变了"才重建
+    if found and (found != old or same_model):
+        sess = open_session(cfg, token, uid, domain, found)
+        if sess:
+            if found != old:
+                log(cfg, "CONV 复用服务端签到会话 %s（原记录 %s）" % (found, old or "无"))
+                state["conversationId"] = found
+                state["conversation_model"] = model
+                save_cloud_state(cfg, state)
+            return found, sess[0], sess[1], True
+
+    if old and same_model and old != found:
+        sess = open_session(cfg, token, uid, domain, old)
+        if sess:
+            return old, sess[0], sess[1], True
+
+    cid, stok, link = create_conversation(cfg, token, uid, domain, model, CONV_NAME)
     if cid:
         state["conversationId"] = cid
         state["conversation_model"] = model
         save_cloud_state(cfg, state)
+        log(cfg, "CONV 新建签到会话 %s" % cid)
     return cid, stok, link, False
 
 
